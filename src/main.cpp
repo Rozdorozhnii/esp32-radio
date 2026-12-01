@@ -15,7 +15,7 @@
 #include "AudioTools/Communication/AudioHttp.h"
 #include "secrets.h"
 
-#define VERSION "v0.4.0"
+#define VERSION "v0.5.0"
 #define LED_PIN 2
 #define BLINK_MS 1000
 #define I2S_BCLK 26
@@ -28,6 +28,10 @@
 #define STATIONS_FILE "/stations.json"
 #define STATIONS_URL "https://raw.githubusercontent.com/Rozdorozhnii/esp32-radio/main/stations.json"
 #define PREFS_NS "radio"
+#define POT_PIN 34
+#define POT_READ_MS 50            // читаємо ручку 20 разів на секунду
+#define POT_THRESHOLD 0.02        // реагуємо на зміну положення > 2%
+#define VOLUME_SAVE_DELAY_MS 2000 // зберігаємо, коли ручку не чіпають 2 с
 
 // ---------- Аудіо-ланцюжок ----------
 AsyncWebServer server(80);
@@ -58,6 +62,13 @@ bool isPlaying = true;
 // ---------- Налаштування (NVS) ----------
 Preferences prefs;
 float currentVolume = START_VOLUME;
+
+// ---------- Потенціометр ----------
+float potPosition = 0;    // згладжене положення ручки 0.0 … 1.0
+float potLastApplied = 0; // положення, з якого востаннє взяли гучність
+unsigned long lastPotReadMs = 0;
+bool volumeDirty = false; // гучність змінилась, але ще не збережена
+unsigned long lastVolumeChangeMs = 0;
 
 // ---------- Кнопки ----------
 struct Button
@@ -243,6 +254,54 @@ void saveStation()
   prefs.end();
 }
 
+// ---------- Гучність / потенціометр ----------
+float readPotRaw()
+{
+  return analogRead(POT_PIN) / 4095.0; // 0 … 4095 → 0.0 … 1.0
+}
+
+void setupPot()
+{
+  potPosition = readPotRaw();
+  potLastApplied = potPosition; // точка відліку; гучність НЕ чіпаємо (soft takeover)
+}
+
+void applyVolume(float v)
+{
+  currentVolume = constrain(v, 0.0, 1.0);
+  volume.setVolume(currentVolume);
+  volumeDirty = true;
+  lastVolumeChangeMs = millis();
+}
+
+void handlePot()
+{
+  if (millis() - lastPotReadMs < POT_READ_MS)
+    return;
+  lastPotReadMs = millis();
+
+  potPosition = potPosition * 0.8 + readPotRaw() * 0.2; // згладжування (EMA)
+
+  if (fabs(potPosition - potLastApplied) < POT_THRESHOLD)
+    return; // ручку не крутили — нічого не робимо
+  potLastApplied = potPosition;
+
+  applyVolume(potPosition * potPosition); // квадратична крива — природніше на слух
+  Serial.printf("🔊 Volume %.0f%%\n", currentVolume * 100);
+}
+
+void saveVolumeIfIdle()
+{
+  if (!volumeDirty || millis() - lastVolumeChangeMs < VOLUME_SAVE_DELAY_MS)
+    return;
+  volumeDirty = false;
+
+  prefs.begin(PREFS_NS, false);
+  prefs.putFloat("volume", currentVolume);
+  prefs.end();
+  Serial.printf("💾 Volume %.0f%% saved\n", currentVolume * 100);
+}
+
 // ---------- Плеєр ----------
 void playStation(int index)
 {
@@ -393,6 +452,7 @@ void setup()
   setupStorage();
   loadStations();
   loadSettings(); // після loadStations — перевіряє розмір списку
+  setupPot();     // точка відліку для ручки; гучність лишається збереженою
 
   connectWiFi();
   setupAudio();
@@ -422,6 +482,9 @@ void loop()
     togglePause();
   if (wasPressed(btnNext))
     nextStation();
+
+  handlePot();
+  saveVolumeIfIdle();
 
   if (isPlaying)
   {
