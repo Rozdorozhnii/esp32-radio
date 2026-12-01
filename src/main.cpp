@@ -1,0 +1,454 @@
+#include <Arduino.h>
+#include <WiFi.h>
+#include <ESPmDNS.h>
+#include <AsyncTCP.h>
+#include <ESPAsyncWebServer.h>
+#include <ElegantOTA.h>
+#include <LittleFS.h>
+#include <ArduinoJson.h>
+#include <Preferences.h>
+#include <HTTPClient.h>
+#include <WiFiClientSecure.h>
+#include <vector>
+#include "AudioTools.h"
+#include "AudioTools/AudioCodecs/CodecMP3Helix.h"
+#include "AudioTools/Communication/AudioHttp.h"
+#include "secrets.h"
+
+#define VERSION "v0.4.0"
+#define LED_PIN 2
+#define BLINK_MS 1000
+#define I2S_BCLK 26
+#define I2S_LRC 25
+#define I2S_DIN 22
+#define START_VOLUME 0.3 // 0.0 … 1.0
+#define DEBOUNCE_MS 50
+#define STALL_TIMEOUT_MS 5000 // скільки чекаємо без даних, перш ніж перепідключитись
+#define MAX_RECONNECTS 3      // після стількох невдач поспіль — наступна станція
+#define STATIONS_FILE "/stations.json"
+#define STATIONS_URL "https://raw.githubusercontent.com/Rozdorozhnii/esp32-radio/main/stations.json"
+#define PREFS_NS "radio"
+
+// ---------- Аудіо-ланцюжок ----------
+AsyncWebServer server(80);
+URLStream url;                                              // джерело: HTTP-потік
+I2SStream i2s;                                              // приймач: MAX98357A
+VolumeStream volume(i2s);                                   // регулятор гучності перед I2S
+EncodedAudioStream decoder(&volume, new MP3DecoderHelix()); // MP3 → PCM
+StreamCopy copier(decoder, url);                            // "насос": url → decoder
+
+// ---------- Станції ----------
+struct Station
+{
+  String name;
+  String url;
+};
+
+const std::vector<Station> DEFAULT_STATIONS = {
+    {"HitFM", "https://online.hitfm.ua/HitFM"},
+    {"HitFM_Ukr", "https://online.hitfm.ua/HitFM_Ukr"},
+    {"HitFM_Best", "https://online.hitfm.ua/HitFM_Best"},
+    {"HitFM_Top", "https://online.hitfm.ua/HitFM_Top"},
+};
+
+std::vector<Station> stations;
+int currentStation = 0;
+bool isPlaying = true;
+
+// ---------- Налаштування (NVS) ----------
+Preferences prefs;
+float currentVolume = START_VOLUME;
+
+// ---------- Кнопки ----------
+struct Button
+{
+  uint8_t pin;
+  bool lastReading;
+  bool stableState;
+  unsigned long lastChangeMs;
+};
+
+Button btnPrev = {32, HIGH, HIGH, 0};
+Button btnPause = {33, HIGH, HIGH, 0};
+Button btnNext = {27, HIGH, HIGH, 0};
+
+// ---------- LED ----------
+unsigned long lastToggle = 0;
+bool ledState = false;
+
+// ---------- Метрики / watchdog ----------
+unsigned long lastStatsMs = 0;
+size_t bytesSinceStats = 0;
+unsigned long lastDataMs = 0;
+int reconnectAttempts = 0;
+
+// ---------- Фонові задачі ----------
+volatile bool syncRequested = false; // виставляє вебобробник, виконує loop()
+
+// ---------- Системні функції ----------
+void printChipInfo()
+{
+  Serial.printf("Chip:      %s rev %d, %d cores, %lu MHz\n",
+                ESP.getChipModel(), ESP.getChipRevision(),
+                ESP.getChipCores(), ESP.getCpuFreqMHz());
+  Serial.printf("Flash:     %lu bytes\n", ESP.getFlashChipSize());
+  Serial.printf("PSRAM:     %lu bytes\n", ESP.getPsramSize());
+  Serial.printf("Free heap: %lu bytes\n", ESP.getFreeHeap());
+}
+
+void connectWiFi()
+{
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  WiFi.setSleep(false); // стабільніша мережа — важливо для аудіопотоку
+  while (WiFi.status() != WL_CONNECTED)
+  {
+    delay(500);
+    Serial.print(".");
+  }
+  Serial.printf("\nIP: %s\n", WiFi.localIP().toString().c_str());
+  MDNS.begin("radio"); // → http://radio.local
+}
+
+// ---------- Сховище станцій (LittleFS + JSON) ----------
+void setupStorage()
+{
+  if (!LittleFS.begin(true)) // true = відформатувати, якщо не вдалося змонтувати
+  {
+    Serial.println("✖ LittleFS mount failed");
+    return;
+  }
+  Serial.printf("LittleFS: %u / %u bytes used\n", LittleFS.usedBytes(), LittleFS.totalBytes());
+}
+
+bool parseStationsJson(JsonDocument &doc, std::vector<Station> &out)
+{
+  if (!doc.is<JsonArray>())
+    return false;
+
+  out.clear();
+  for (JsonObject o : doc.as<JsonArray>())
+  {
+    String name = o["name"] | "";
+    String link = o["url"] | "";
+    if (name.isEmpty() || !link.startsWith("http"))
+      continue; // пропускаємо биті записи, а не валимо весь список
+    out.push_back({name, link});
+  }
+  return !out.empty();
+}
+
+void saveStations()
+{
+  JsonDocument doc;
+  JsonArray arr = doc.to<JsonArray>();
+  for (const Station &s : stations)
+  {
+    JsonObject o = arr.add<JsonObject>();
+    o["name"] = s.name;
+    o["url"] = s.url;
+  }
+
+  File f = LittleFS.open(STATIONS_FILE, "w");
+  serializeJsonPretty(doc, f);
+  f.close();
+  Serial.printf("💾 Saved %u stations\n", stations.size());
+}
+
+void loadStations()
+{
+  if (!LittleFS.exists(STATIONS_FILE))
+  {
+    Serial.println("stations.json not found → seeding defaults");
+    stations = DEFAULT_STATIONS;
+    saveStations();
+    return;
+  }
+
+  File f = LittleFS.open(STATIONS_FILE, "r");
+  JsonDocument doc;
+  DeserializationError err = deserializeJson(doc, f);
+  f.close();
+
+  std::vector<Station> loaded;
+  if (err || !parseStationsJson(doc, loaded))
+  {
+    Serial.println("✖ stations.json broken → defaults");
+    stations = DEFAULT_STATIONS;
+    saveStations();
+  }
+  else
+  {
+    stations = loaded;
+  }
+  Serial.printf("📻 Loaded %u stations\n", stations.size());
+}
+
+bool syncStations()
+{
+  Serial.println("🔄 Sync: " STATIONS_URL);
+
+  WiFiClientSecure client;
+  client.setInsecure(); // шифруємо, але не перевіряємо сертифікат — для публічного списку прийнятно
+  HTTPClient http;
+  http.begin(client, STATIONS_URL);
+  http.setTimeout(10000);
+
+  int code = http.GET();
+  if (code != HTTP_CODE_OK)
+  {
+    Serial.printf("✖ Sync failed: HTTP %d\n", code);
+    http.end();
+    return false;
+  }
+
+  String body = http.getString();
+  http.end();
+
+  JsonDocument doc;
+  std::vector<Station> fresh;
+  if (deserializeJson(doc, body) || !parseStationsJson(doc, fresh))
+  {
+    Serial.println("✖ Sync: invalid JSON, keeping current list");
+    return false;
+  }
+
+  stations = fresh;
+  saveStations();
+  if (currentStation >= (int)stations.size()) // список міг зменшитись
+    currentStation = 0;
+
+  Serial.printf("✅ Synced %u stations from server\n", stations.size());
+  return true;
+}
+
+// ---------- Налаштування (Preferences) ----------
+void loadSettings()
+{
+  prefs.begin(PREFS_NS, true); // true = тільки читання
+  currentStation = prefs.getInt("station", 0);
+  currentVolume = prefs.getFloat("volume", START_VOLUME);
+  prefs.end();
+
+  if (currentStation >= (int)stations.size()) // список міг зменшитись
+    currentStation = 0;
+
+  Serial.printf("⚙ Settings: station %d, volume %.2f\n", currentStation, currentVolume);
+}
+
+void saveStation()
+{
+  prefs.begin(PREFS_NS, false); // false = читання і запис
+  prefs.putInt("station", currentStation);
+  prefs.end();
+}
+
+// ---------- Плеєр ----------
+void playStation(int index)
+{
+  currentStation = index;
+  url.end();     // закрити поточне HTTP-з'єднання
+  decoder.end(); // скинути стан MP3-декодера
+  decoder.begin();
+  url.begin(stations[index].url.c_str(), "audio/mp3");
+  isPlaying = true;
+  Serial.printf("▶ [%d/%u] %s\n", index + 1, stations.size(), stations[index].name.c_str());
+  lastDataMs = millis(); // даємо новому з'єднанню 5 секунд «фори»
+}
+
+void nextStation()
+{
+  reconnectAttempts = 0;
+  playStation((currentStation + 1) % (int)stations.size());
+  saveStation();
+}
+
+void prevStation()
+{
+  reconnectAttempts = 0;
+  playStation((currentStation - 1 + (int)stations.size()) % (int)stations.size());
+  saveStation();
+}
+
+void togglePause()
+{
+  if (isPlaying)
+  {
+    url.end();
+    isPlaying = false;
+    Serial.println("⏸ pause");
+  }
+  else
+  {
+    reconnectAttempts = 0;
+    playStation(currentStation);
+  }
+}
+
+void checkStreamHealth()
+{
+  if (!isPlaying || millis() - lastDataMs < STALL_TIMEOUT_MS)
+    return;
+
+  reconnectAttempts++;
+  if (reconnectAttempts > MAX_RECONNECTS)
+  {
+    Serial.printf("✖ %s не відповідає, перемикаю на наступну\n", stations[currentStation].name.c_str());
+    nextStation();
+  }
+  else
+  {
+    Serial.printf("⚠ Потік зупинився, перепідключення %d/%d\n", reconnectAttempts, MAX_RECONNECTS);
+    playStation(currentStation);
+  }
+}
+
+void handleSyncRequest()
+{
+  if (!syncRequested)
+    return;
+  syncRequested = false;
+
+  bool wasPlaying = isPlaying;
+  url.end(); // звільняємо пам'ять потоку: два TLS-з'єднання одночасно — забагато
+  syncStations();
+
+  if (wasPlaying)
+    playStation(currentStation);
+}
+
+// ---------- Кнопки ----------
+bool wasPressed(Button &b)
+{
+  bool reading = digitalRead(b.pin);
+
+  if (reading != b.lastReading) // сигнал змінився → перезапуск таймера
+  {
+    b.lastReading = reading;
+    b.lastChangeMs = millis();
+  }
+
+  if (millis() - b.lastChangeMs > DEBOUNCE_MS && reading != b.stableState)
+  {
+    b.stableState = reading;     // стан стабільний 50 мс → приймаємо
+    return b.stableState == LOW; // true лише в момент натискання
+  }
+  return false;
+}
+
+// ---------- Ініціалізація ----------
+void setupAudio()
+{
+  auto config = i2s.defaultConfig(TX_MODE); // TX = передаємо звук назовні
+  config.pin_bck = I2S_BCLK;
+  config.pin_ws = I2S_LRC; // ws = word select, те саме що LRC
+  config.pin_data = I2S_DIN;
+  i2s.begin(config);
+
+  volume.begin(config);
+  volume.setVolume(currentVolume);
+
+  playStation(currentStation);
+}
+
+void setupRoutes()
+{
+  server.on("/", HTTP_GET, [](AsyncWebServerRequest *request)
+            { request->send(200, "text/plain", "ESP32 radio, firmware " VERSION); });
+
+  server.on("/api/info", HTTP_GET, [](AsyncWebServerRequest *request)
+            {
+    char json[200];
+    snprintf(json, sizeof(json),
+             "{\"version\":\"" VERSION "\",\"chip\":\"%s\",\"psram\":%lu,\"freeHeap\":%lu,\"uptimeMs\":%lu}",
+             ESP.getChipModel(), ESP.getPsramSize(),
+             ESP.getFreeHeap(), millis());
+    request->send(200, "application/json", json); });
+
+  server.on("/api/stations", HTTP_GET, [](AsyncWebServerRequest *request)
+            { request->send(LittleFS, STATIONS_FILE, "application/json"); });
+
+  server.on("/api/stations/sync", HTTP_POST, [](AsyncWebServerRequest *request)
+            {
+    syncRequested = true;
+    request->send(202, "application/json", "{\"status\":\"sync scheduled\"}"); });
+
+  server.on("/api/stations/reset", HTTP_POST, [](AsyncWebServerRequest *request)
+            {
+    stations = DEFAULT_STATIONS;
+    saveStations();
+    request->send(200, "application/json", "{\"ok\":true}"); });
+}
+
+void setup()
+{
+  Serial.begin(115200);
+  pinMode(LED_PIN, OUTPUT);
+  pinMode(btnPrev.pin, INPUT_PULLUP);
+  pinMode(btnPause.pin, INPUT_PULLUP);
+  pinMode(btnNext.pin, INPUT_PULLUP);
+  delay(500); // дати монітору час підключитися
+  printChipInfo();
+
+  setupStorage();
+  loadStations();
+  loadSettings(); // після loadStations — перевіряє розмір списку
+
+  connectWiFi();
+  setupAudio();
+  setupRoutes();
+
+  ElegantOTA.begin(&server);
+  ElegantOTA.setAuth(OTA_USER, OTA_PASS);
+  ElegantOTA.onStart([]()
+                     { Serial.println("OTA start"); });
+  ElegantOTA.onProgress([](size_t cur, size_t total)
+                        { Serial.printf("OTA: %u / %u\r", cur, total); });
+  ElegantOTA.onEnd([](bool ok)
+                   { Serial.println(ok ? "\nOTA OK" : "\nOTA FAILED"); });
+
+  server.begin();
+
+  Serial.println("Ready: http://radio.local/  |  /api/info  |  /api/stations");
+}
+
+void loop()
+{
+  ElegantOTA.loop();
+
+  if (wasPressed(btnPrev))
+    prevStation();
+  if (wasPressed(btnPause))
+    togglePause();
+  if (wasPressed(btnNext))
+    nextStation();
+
+  if (isPlaying)
+  {
+    size_t n = copier.copy();
+    bytesSinceStats += n;
+    if (n > 0)
+    {
+      lastDataMs = millis();
+      reconnectAttempts = 0; // дані пішли → з'єднання здорове
+    }
+  }
+  checkStreamHealth();
+  handleSyncRequest();
+
+  if (millis() - lastToggle >= BLINK_MS)
+  {
+    lastToggle = millis();
+    ledState = !ledState;
+    digitalWrite(LED_PIN, ledState);
+  }
+
+  if (millis() - lastStatsMs >= 2000)
+  {
+    float kbps = bytesSinceStats * 8.0 / (millis() - lastStatsMs); // біти / мс = кбіт/с
+    Serial.printf("RSSI: %d dBm | stream: %.0f kbps | heap: %lu\n",
+                  WiFi.RSSI(), kbps, ESP.getFreeHeap());
+    bytesSinceStats = 0;
+    lastStatsMs = millis();
+  }
+}
