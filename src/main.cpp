@@ -15,10 +15,11 @@
 #include "AudioTools/AudioCodecs/CodecMP3Helix.h"
 #include "AudioTools/Communication/AudioHttp.h"
 #include "secrets.h"
+#include "web_ui.h"
 
-#define VERSION "v0.6.0"
+#define VERSION "v0.7.1"
 #define LED_PIN 2
-#define BLINK_MS 1000
+#define LED_FLASH_MS 100 // тривалість спалаху
 #define I2S_BCLK 26
 #define I2S_LRC 25
 #define I2S_DIN 22
@@ -97,8 +98,8 @@ Button btnPause = {33, HIGH, HIGH, 0};
 Button btnNext = {27, HIGH, HIGH, 0};
 
 // ---------- LED ----------
-unsigned long lastToggle = 0;
-bool ledState = false;
+bool ledOn = false;
+unsigned long ledOnAtMs = 0;
 
 // ---------- Метрики / watchdog ----------
 unsigned long lastStatsMs = 0;
@@ -106,8 +107,21 @@ size_t bytesSinceStats = 0;
 unsigned long lastDataMs = 0;
 int reconnectAttempts = 0;
 
-// ---------- Фонові задачі ----------
-volatile bool syncRequested = false; // виставляє вебобробник, виконує loop()
+// ---------- Фонові задачі (вебобробник ставить, loop() виконує) ----------
+volatile bool syncRequested = false;
+
+enum class Command
+{
+  None,
+  Play,
+  TogglePause,
+  Next,
+  Prev,
+  Volume
+};
+
+volatile Command pendingCommand = Command::None;
+volatile int pendingArg = 0;
 
 // ---------- Системні функції ----------
 void printChipInfo()
@@ -118,6 +132,23 @@ void printChipInfo()
   Serial.printf("Flash:     %lu bytes\n", ESP.getFlashChipSize());
   Serial.printf("PSRAM:     %lu bytes\n", ESP.getPsramSize());
   Serial.printf("Free heap: %lu bytes\n", ESP.getFreeHeap());
+}
+
+// ---------- LED ----------
+void flashLed()
+{
+  digitalWrite(LED_PIN, HIGH);
+  ledOn = true;
+  ledOnAtMs = millis();
+}
+
+void updateLed()
+{
+  if (ledOn && millis() - ledOnAtMs >= LED_FLASH_MS)
+  {
+    digitalWrite(LED_PIN, LOW);
+    ledOn = false;
+  }
 }
 
 // ---------- Дисплей ----------
@@ -402,6 +433,7 @@ void handleSyncRequest()
   if (!syncRequested)
     return;
   syncRequested = false;
+  flashLed();
 
   bool wasPlaying = isPlaying;
   url.end(); // звільняємо пам'ять потоку: два TLS-з'єднання одночасно — забагато
@@ -411,6 +443,50 @@ void handleSyncRequest()
 
   if (wasPlaying)
     playStation(currentStation);
+}
+
+// ---------- Команди з вебінтерфейсу ----------
+void queueCommand(Command c, int arg = 0)
+{
+  pendingArg = arg;
+  pendingCommand = c; // ставимо останнім — loop() бачить команду лише з готовим аргументом
+}
+
+void handleWebCommand()
+{
+  Command c = pendingCommand;
+  if (c == Command::None)
+    return;
+  flashLed();
+  int arg = pendingArg;
+  pendingCommand = Command::None;
+
+  switch (c)
+  {
+  case Command::Play:
+    if (arg >= 0 && arg < (int)stations.size())
+    {
+      reconnectAttempts = 0;
+      playStation(arg);
+      saveStation();
+    }
+    break;
+  case Command::TogglePause:
+    togglePause();
+    break;
+  case Command::Next:
+    nextStation();
+    break;
+  case Command::Prev:
+    prevStation();
+    break;
+  case Command::Volume:
+    applyVolume(arg / 100.0);
+    Serial.printf("🔊 Volume %d%% (web)\n", arg);
+    break;
+  default:
+    break;
+  }
 }
 
 void updateLcd()
@@ -464,39 +540,94 @@ void setupAudio()
   playStation(currentStation);
 }
 
+void sendAccepted(AsyncWebServerRequest *r)
+{
+  r->send(202, "application/json", "{\"status\":\"accepted\"}");
+}
+
 void setupRoutes()
 {
-  server.on("/", HTTP_GET, [](AsyncWebServerRequest *request)
-            { request->send(200, "text/plain", "ESP32 radio, firmware " VERSION); });
+  // ----- Сторінка -----
+  server.on("/", HTTP_GET, [](AsyncWebServerRequest *r)
+            { r->send(200, "text/html", INDEX_HTML); });
 
-  server.on("/api/info", HTTP_GET, [](AsyncWebServerRequest *request)
+  // ----- Читання стану -----
+  server.on("/api/status", HTTP_GET, [](AsyncWebServerRequest *r)
+            {
+    JsonDocument doc;
+    int idx = currentStation;
+    doc["version"] = VERSION;
+    doc["station"] = idx;
+    doc["stationName"] = idx < (int)stations.size() ? stations[idx].name : "";
+    doc["playing"] = isPlaying;
+    doc["volume"] = (int)(currentVolume * 100 + 0.5);
+    doc["rssi"] = WiFi.RSSI();
+    doc["freeHeap"] = ESP.getFreeHeap();
+    doc["uptimeMs"] = millis();
+    String out;
+    serializeJson(doc, out);
+    r->send(200, "application/json", out); });
+
+  server.on("/api/info", HTTP_GET, [](AsyncWebServerRequest *r)
             {
     char json[200];
     snprintf(json, sizeof(json),
              "{\"version\":\"" VERSION "\",\"chip\":\"%s\",\"psram\":%lu,\"freeHeap\":%lu,\"uptimeMs\":%lu}",
              ESP.getChipModel(), ESP.getPsramSize(),
              ESP.getFreeHeap(), millis());
-    request->send(200, "application/json", json); });
+    r->send(200, "application/json", json); });
 
-  server.on("/api/stations", HTTP_GET, [](AsyncWebServerRequest *request)
-            { request->send(LittleFS, STATIONS_FILE, "application/json"); });
+  server.on("/api/stations", HTTP_GET, [](AsyncWebServerRequest *r)
+            { r->send(LittleFS, STATIONS_FILE, "application/json"); });
 
-  server.on("/api/stations/sync", HTTP_POST, [](AsyncWebServerRequest *request)
+  // ----- Команди (виконуються в loop()) -----
+  server.on("/api/play", HTTP_POST, [](AsyncWebServerRequest *r)
+            {
+    if (!r->hasParam("index", true))
+    {
+      r->send(400, "application/json", "{\"error\":\"index required\"}");
+      return;
+    }
+    queueCommand(Command::Play, r->getParam("index", true)->value().toInt());
+    sendAccepted(r); });
+
+  server.on("/api/pause", HTTP_POST, [](AsyncWebServerRequest *r)
+            { queueCommand(Command::TogglePause); sendAccepted(r); });
+
+  server.on("/api/next", HTTP_POST, [](AsyncWebServerRequest *r)
+            { queueCommand(Command::Next); sendAccepted(r); });
+
+  server.on("/api/prev", HTTP_POST, [](AsyncWebServerRequest *r)
+            { queueCommand(Command::Prev); sendAccepted(r); });
+
+  server.on("/api/volume", HTTP_POST, [](AsyncWebServerRequest *r)
+            {
+    if (!r->hasParam("value", true))
+    {
+      r->send(400, "application/json", "{\"error\":\"value required\"}");
+      return;
+    }
+    int v = constrain(r->getParam("value", true)->value().toInt(), 0, 100);
+    queueCommand(Command::Volume, v);
+    sendAccepted(r); });
+
+  server.on("/api/stations/sync", HTTP_POST, [](AsyncWebServerRequest *r)
             {
     syncRequested = true;
-    request->send(202, "application/json", "{\"status\":\"sync scheduled\"}"); });
+    sendAccepted(r); });
 
-  server.on("/api/stations/reset", HTTP_POST, [](AsyncWebServerRequest *request)
+  server.on("/api/stations/reset", HTTP_POST, [](AsyncWebServerRequest *r)
             {
     stations = DEFAULT_STATIONS;
     saveStations();
-    request->send(200, "application/json", "{\"ok\":true}"); });
+    r->send(200, "application/json", "{\"ok\":true}"); });
 }
 
 void setup()
 {
   Serial.begin(115200);
   pinMode(LED_PIN, OUTPUT);
+  digitalWrite(LED_PIN, LOW);
   pinMode(btnPrev.pin, INPUT_PULLUP);
   pinMode(btnPause.pin, INPUT_PULLUP);
   pinMode(btnNext.pin, INPUT_PULLUP);
@@ -524,7 +655,7 @@ void setup()
 
   server.begin();
 
-  Serial.println("Ready: http://radio.local/  |  /api/info  |  /api/stations");
+  Serial.println("Ready: http://radio.local/");
 }
 
 void loop()
@@ -532,14 +663,24 @@ void loop()
   ElegantOTA.loop();
 
   if (wasPressed(btnPrev))
+  {
+    flashLed();
     prevStation();
+  }
   if (wasPressed(btnPause))
+  {
+    flashLed();
     togglePause();
+  }
   if (wasPressed(btnNext))
+  {
+    flashLed();
     nextStation();
+  }
 
   handlePot();
   saveVolumeIfIdle();
+  handleWebCommand();
 
   if (isPlaying)
   {
@@ -554,13 +695,7 @@ void loop()
   checkStreamHealth();
   handleSyncRequest();
   updateLcd();
-
-  if (millis() - lastToggle >= BLINK_MS)
-  {
-    lastToggle = millis();
-    ledState = !ledState;
-    digitalWrite(LED_PIN, ledState);
-  }
+  updateLed();
 
   if (millis() - lastStatsMs >= 2000)
   {

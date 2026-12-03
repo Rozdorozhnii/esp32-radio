@@ -1,10 +1,9 @@
 [
-  { "name": "HitFM", "url": "https://online.hitfm.ua/HitFM" },
-  { "name": "HitFM_Ukr", "url": "https://online.hitfm.ua/HitFM_Ukr" },
-  { "name": "HitFM_Best", "url": "https://online.hitfm.ua/HitFM_Best" },
-  { "name": "HitFM_Top", "url": "https://online.hitfm.ua/HitFM_Top" },
-  {
-    "name": "Radio Swiss Jazz",
-    "url": "http://stream.srg-ssr.ch/m/rsj/mp3_128"
-  }
+  { "name": "HitFM", "url": "http://online.hitfm.ua/HitFM" },
+  { "name": "HitFM_Ukr", "url": "http://online.hitfm.ua/HitFM_Ukr" },
+  { "name": "HitFM_Best", "url": "http://online.hitfm.ua/HitFM_Best" },
+  { "name": "HitFM_Top", "url": "http://online.hitfm.ua/HitFM_Top" },
+  { "name": "KissFM_Ukr", "url": "http://online.kissfm.ua/KissFM_Ukr" },
+  { "name": "Avtoradio", "url": "https://cast.mediaonline.net.ua/avtoradio" },
+  { "name": "RadioRelax", "url": "http://online.radiorelax.ua/RadioRelax" }
 ]
