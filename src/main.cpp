@@ -9,13 +9,14 @@
 #include <Preferences.h>
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
+#include <LiquidCrystal.h>
 #include <vector>
 #include "AudioTools.h"
 #include "AudioTools/AudioCodecs/CodecMP3Helix.h"
 #include "AudioTools/Communication/AudioHttp.h"
 #include "secrets.h"
 
-#define VERSION "v0.5.0"
+#define VERSION "v0.6.0"
 #define LED_PIN 2
 #define BLINK_MS 1000
 #define I2S_BCLK 26
@@ -32,6 +33,13 @@
 #define POT_READ_MS 50            // читаємо ручку 20 разів на секунду
 #define POT_THRESHOLD 0.02        // реагуємо на зміну положення > 2%
 #define VOLUME_SAVE_DELAY_MS 2000 // зберігаємо, коли ручку не чіпають 2 с
+#define LCD_RS 21
+#define LCD_E 19
+#define LCD_D4 18
+#define LCD_D5 17
+#define LCD_D6 16
+#define LCD_D7 4
+#define LCD_REFRESH_MS 1000
 
 // ---------- Аудіо-ланцюжок ----------
 AsyncWebServer server(80);
@@ -70,6 +78,11 @@ unsigned long lastPotReadMs = 0;
 bool volumeDirty = false; // гучність змінилась, але ще не збережена
 unsigned long lastVolumeChangeMs = 0;
 
+// ---------- Дисплей ----------
+LiquidCrystal lcd(LCD_RS, LCD_E, LCD_D4, LCD_D5, LCD_D6, LCD_D7);
+bool lcdDirty = true; // щось змінилось — перемалювати одразу
+unsigned long lastLcdMs = 0;
+
 // ---------- Кнопки ----------
 struct Button
 {
@@ -107,6 +120,22 @@ void printChipInfo()
   Serial.printf("Free heap: %lu bytes\n", ESP.getFreeHeap());
 }
 
+// ---------- Дисплей ----------
+void lcdPrintLine(uint8_t row, const char *text)
+{
+  char buf[17];
+  snprintf(buf, sizeof(buf), "%-16.16s", text); // рівно 16 символів: обрізати або доповнити пробілами
+  lcd.setCursor(0, row);
+  lcd.print(buf);
+}
+
+void setupLcd()
+{
+  lcd.begin(16, 2);
+  lcdPrintLine(0, "ESP32 Radio " VERSION);
+  lcdPrintLine(1, "Connecting WiFi");
+}
+
 void connectWiFi()
 {
   WiFi.mode(WIFI_STA);
@@ -117,8 +146,11 @@ void connectWiFi()
     delay(500);
     Serial.print(".");
   }
-  Serial.printf("\nIP: %s\n", WiFi.localIP().toString().c_str());
+  String ip = WiFi.localIP().toString();
+  Serial.printf("\nIP: %s\n", ip.c_str());
+  lcdPrintLine(1, ip.c_str());
   MDNS.begin("radio"); // → http://radio.local
+  delay(1500);         // показати IP на екрані перед стартом звуку
 }
 
 // ---------- Сховище станцій (LittleFS + JSON) ----------
@@ -272,6 +304,7 @@ void applyVolume(float v)
   volume.setVolume(currentVolume);
   volumeDirty = true;
   lastVolumeChangeMs = millis();
+  lcdDirty = true;
 }
 
 void handlePot()
@@ -313,6 +346,7 @@ void playStation(int index)
   isPlaying = true;
   Serial.printf("▶ [%d/%u] %s\n", index + 1, stations.size(), stations[index].name.c_str());
   lastDataMs = millis(); // даємо новому з'єднанню 5 секунд «фори»
+  lcdDirty = true;
 }
 
 void nextStation()
@@ -335,6 +369,7 @@ void togglePause()
   {
     url.end();
     isPlaying = false;
+    lcdDirty = true;
     Serial.println("⏸ pause");
   }
   else
@@ -370,10 +405,29 @@ void handleSyncRequest()
 
   bool wasPlaying = isPlaying;
   url.end(); // звільняємо пам'ять потоку: два TLS-з'єднання одночасно — забагато
+  lcdPrintLine(1, "Syncing...");
   syncStations();
+  lcdDirty = true;
 
   if (wasPlaying)
     playStation(currentStation);
+}
+
+void updateLcd()
+{
+  if (!lcdDirty && millis() - lastLcdMs < LCD_REFRESH_MS)
+    return;
+  lcdDirty = false;
+  lastLcdMs = millis();
+
+  lcdPrintLine(0, stations[currentStation].name.c_str());
+
+  char line[17];
+  snprintf(line, sizeof(line), "%-2s V%3d%% %4ddB",
+           isPlaying ? ">" : "||",
+           (int)(currentVolume * 100 + 0.5),
+           (int)WiFi.RSSI());
+  lcdPrintLine(1, line);
 }
 
 // ---------- Кнопки ----------
@@ -446,6 +500,7 @@ void setup()
   pinMode(btnPrev.pin, INPUT_PULLUP);
   pinMode(btnPause.pin, INPUT_PULLUP);
   pinMode(btnNext.pin, INPUT_PULLUP);
+  setupLcd(); // якомога раніше — щоб одразу бачити стан старту
   delay(500); // дати монітору час підключитися
   printChipInfo();
 
@@ -461,7 +516,7 @@ void setup()
   ElegantOTA.begin(&server);
   ElegantOTA.setAuth(OTA_USER, OTA_PASS);
   ElegantOTA.onStart([]()
-                     { Serial.println("OTA start"); });
+                     { Serial.println("OTA start"); lcdPrintLine(1, "OTA update..."); });
   ElegantOTA.onProgress([](size_t cur, size_t total)
                         { Serial.printf("OTA: %u / %u\r", cur, total); });
   ElegantOTA.onEnd([](bool ok)
@@ -498,6 +553,7 @@ void loop()
   }
   checkStreamHealth();
   handleSyncRequest();
+  updateLcd();
 
   if (millis() - lastToggle >= BLINK_MS)
   {
