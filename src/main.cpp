@@ -15,32 +15,9 @@
 #include "AudioTools/AudioCodecs/CodecMP3Helix.h"
 #include "AudioTools/Communication/AudioHttp.h"
 #include "secrets.h"
+#include "config.h"
+#include "led.h"
 #include "web_ui.h"
-
-#define VERSION "v0.7.1"
-#define LED_PIN 2
-#define LED_FLASH_MS 100 // тривалість спалаху
-#define I2S_BCLK 26
-#define I2S_LRC 25
-#define I2S_DIN 22
-#define START_VOLUME 0.3 // 0.0 … 1.0
-#define DEBOUNCE_MS 50
-#define STALL_TIMEOUT_MS 5000 // скільки чекаємо без даних, перш ніж перепідключитись
-#define MAX_RECONNECTS 3      // після стількох невдач поспіль — наступна станція
-#define STATIONS_FILE "/stations.json"
-#define STATIONS_URL "https://raw.githubusercontent.com/Rozdorozhnii/esp32-radio/main/stations.json"
-#define PREFS_NS "radio"
-#define POT_PIN 34
-#define POT_READ_MS 50            // читаємо ручку 20 разів на секунду
-#define POT_THRESHOLD 0.02        // реагуємо на зміну положення > 2%
-#define VOLUME_SAVE_DELAY_MS 2000 // зберігаємо, коли ручку не чіпають 2 с
-#define LCD_RS 21
-#define LCD_E 19
-#define LCD_D4 18
-#define LCD_D5 17
-#define LCD_D6 16
-#define LCD_D7 4
-#define LCD_REFRESH_MS 1000
 
 // ---------- Аудіо-ланцюжок ----------
 AsyncWebServer server(80);
@@ -93,13 +70,9 @@ struct Button
   unsigned long lastChangeMs;
 };
 
-Button btnPrev = {32, HIGH, HIGH, 0};
-Button btnPause = {33, HIGH, HIGH, 0};
-Button btnNext = {27, HIGH, HIGH, 0};
-
-// ---------- LED ----------
-bool ledOn = false;
-unsigned long ledOnAtMs = 0;
+Button btnPrev = {BTN_PREV_PIN, HIGH, HIGH, 0};
+Button btnPause = {BTN_PAUSE_PIN, HIGH, HIGH, 0};
+Button btnNext = {BTN_NEXT_PIN, HIGH, HIGH, 0};
 
 // ---------- Метрики / watchdog ----------
 unsigned long lastStatsMs = 0;
@@ -134,23 +107,6 @@ void printChipInfo()
   Serial.printf("Free heap: %lu bytes\n", ESP.getFreeHeap());
 }
 
-// ---------- LED ----------
-void flashLed()
-{
-  digitalWrite(LED_PIN, HIGH);
-  ledOn = true;
-  ledOnAtMs = millis();
-}
-
-void updateLed()
-{
-  if (ledOn && millis() - ledOnAtMs >= LED_FLASH_MS)
-  {
-    digitalWrite(LED_PIN, LOW);
-    ledOn = false;
-  }
-}
-
 // ---------- Дисплей ----------
 void lcdPrintLine(uint8_t row, const char *text)
 {
@@ -180,8 +136,8 @@ void connectWiFi()
   String ip = WiFi.localIP().toString();
   Serial.printf("\nIP: %s\n", ip.c_str());
   lcdPrintLine(1, ip.c_str());
-  MDNS.begin("radio"); // → http://radio.local
-  delay(1500);         // показати IP на екрані перед стартом звуку
+  MDNS.begin(MDNS_NAME); // → http://radio.local
+  delay(1500);           // показати IP на екрані перед стартом звуку
 }
 
 // ---------- Сховище станцій (LittleFS + JSON) ----------
@@ -433,7 +389,7 @@ void handleSyncRequest()
   if (!syncRequested)
     return;
   syncRequested = false;
-  flashLed();
+  Led::flash();
 
   bool wasPlaying = isPlaying;
   url.end(); // звільняємо пам'ять потоку: два TLS-з'єднання одночасно — забагато
@@ -457,7 +413,7 @@ void handleWebCommand()
   Command c = pendingCommand;
   if (c == Command::None)
     return;
-  flashLed();
+  Led::flash();
   int arg = pendingArg;
   pendingCommand = Command::None;
 
@@ -626,8 +582,7 @@ void setupRoutes()
 void setup()
 {
   Serial.begin(115200);
-  pinMode(LED_PIN, OUTPUT);
-  digitalWrite(LED_PIN, LOW);
+  Led::begin();
   pinMode(btnPrev.pin, INPUT_PULLUP);
   pinMode(btnPause.pin, INPUT_PULLUP);
   pinMode(btnNext.pin, INPUT_PULLUP);
@@ -664,17 +619,17 @@ void loop()
 
   if (wasPressed(btnPrev))
   {
-    flashLed();
+    Led::flash();
     prevStation();
   }
   if (wasPressed(btnPause))
   {
-    flashLed();
+    Led::flash();
     togglePause();
   }
   if (wasPressed(btnNext))
   {
-    flashLed();
+    Led::flash();
     nextStation();
   }
 
@@ -695,9 +650,9 @@ void loop()
   checkStreamHealth();
   handleSyncRequest();
   updateLcd();
-  updateLed();
+  Led::tick();
 
-  if (millis() - lastStatsMs >= 2000)
+  if (millis() - lastStatsMs >= STATS_INTERVAL_MS)
   {
     float kbps = bytesSinceStats * 8.0 / (millis() - lastStatsMs); // біти / мс = кбіт/с
     Serial.printf("RSSI: %d dBm | stream: %.0f kbps | heap: %lu\n",
