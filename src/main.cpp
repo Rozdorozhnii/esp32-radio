@@ -7,16 +7,14 @@
 #include <LittleFS.h>
 #include <ArduinoJson.h>
 #include <Preferences.h>
-#include <HTTPClient.h>
-#include <WiFiClientSecure.h>
 #include <LiquidCrystal.h>
-#include <vector>
 #include "AudioTools.h"
 #include "AudioTools/AudioCodecs/CodecMP3Helix.h"
 #include "AudioTools/Communication/AudioHttp.h"
 #include "secrets.h"
 #include "config.h"
 #include "led.h"
+#include "stations.h"
 #include "web_ui.h"
 
 // ---------- Аудіо-ланцюжок ----------
@@ -27,21 +25,6 @@ VolumeStream volume(i2s);                                   // регулято�
 EncodedAudioStream decoder(&volume, new MP3DecoderHelix()); // MP3 → PCM
 StreamCopy copier(decoder, url);                            // "насос": url → decoder
 
-// ---------- Станції ----------
-struct Station
-{
-  String name;
-  String url;
-};
-
-const std::vector<Station> DEFAULT_STATIONS = {
-    {"HitFM", "https://online.hitfm.ua/HitFM"},
-    {"HitFM_Ukr", "https://online.hitfm.ua/HitFM_Ukr"},
-    {"HitFM_Best", "https://online.hitfm.ua/HitFM_Best"},
-    {"HitFM_Top", "https://online.hitfm.ua/HitFM_Top"},
-};
-
-std::vector<Station> stations;
 int currentStation = 0;
 bool isPlaying = true;
 
@@ -90,7 +73,8 @@ enum class Command
   TogglePause,
   Next,
   Prev,
-  Volume
+  Volume,
+  ResetStations
 };
 
 volatile Command pendingCommand = Command::None;
@@ -140,118 +124,6 @@ void connectWiFi()
   delay(1500);           // показати IP на екрані перед стартом звуку
 }
 
-// ---------- Сховище станцій (LittleFS + JSON) ----------
-void setupStorage()
-{
-  if (!LittleFS.begin(true)) // true = відформатувати, якщо не вдалося змонтувати
-  {
-    Serial.println("✖ LittleFS mount failed");
-    return;
-  }
-  Serial.printf("LittleFS: %u / %u bytes used\n", LittleFS.usedBytes(), LittleFS.totalBytes());
-}
-
-bool parseStationsJson(JsonDocument &doc, std::vector<Station> &out)
-{
-  if (!doc.is<JsonArray>())
-    return false;
-
-  out.clear();
-  for (JsonObject o : doc.as<JsonArray>())
-  {
-    String name = o["name"] | "";
-    String link = o["url"] | "";
-    if (name.isEmpty() || !link.startsWith("http"))
-      continue; // пропускаємо биті записи, а не валимо весь список
-    out.push_back({name, link});
-  }
-  return !out.empty();
-}
-
-void saveStations()
-{
-  JsonDocument doc;
-  JsonArray arr = doc.to<JsonArray>();
-  for (const Station &s : stations)
-  {
-    JsonObject o = arr.add<JsonObject>();
-    o["name"] = s.name;
-    o["url"] = s.url;
-  }
-
-  File f = LittleFS.open(STATIONS_FILE, "w");
-  serializeJsonPretty(doc, f);
-  f.close();
-  Serial.printf("💾 Saved %u stations\n", stations.size());
-}
-
-void loadStations()
-{
-  if (!LittleFS.exists(STATIONS_FILE))
-  {
-    Serial.println("stations.json not found → seeding defaults");
-    stations = DEFAULT_STATIONS;
-    saveStations();
-    return;
-  }
-
-  File f = LittleFS.open(STATIONS_FILE, "r");
-  JsonDocument doc;
-  DeserializationError err = deserializeJson(doc, f);
-  f.close();
-
-  std::vector<Station> loaded;
-  if (err || !parseStationsJson(doc, loaded))
-  {
-    Serial.println("✖ stations.json broken → defaults");
-    stations = DEFAULT_STATIONS;
-    saveStations();
-  }
-  else
-  {
-    stations = loaded;
-  }
-  Serial.printf("📻 Loaded %u stations\n", stations.size());
-}
-
-bool syncStations()
-{
-  Serial.println("🔄 Sync: " STATIONS_URL);
-
-  WiFiClientSecure client;
-  client.setInsecure(); // шифруємо, але не перевіряємо сертифікат — для публічного списку прийнятно
-  HTTPClient http;
-  http.begin(client, STATIONS_URL);
-  http.setTimeout(10000);
-
-  int code = http.GET();
-  if (code != HTTP_CODE_OK)
-  {
-    Serial.printf("✖ Sync failed: HTTP %d\n", code);
-    http.end();
-    return false;
-  }
-
-  String body = http.getString();
-  http.end();
-
-  JsonDocument doc;
-  std::vector<Station> fresh;
-  if (deserializeJson(doc, body) || !parseStationsJson(doc, fresh))
-  {
-    Serial.println("✖ Sync: invalid JSON, keeping current list");
-    return false;
-  }
-
-  stations = fresh;
-  saveStations();
-  if (currentStation >= (int)stations.size()) // список міг зменшитись
-    currentStation = 0;
-
-  Serial.printf("✅ Synced %u stations from server\n", stations.size());
-  return true;
-}
-
 // ---------- Налаштування (Preferences) ----------
 void loadSettings()
 {
@@ -260,7 +132,7 @@ void loadSettings()
   currentVolume = prefs.getFloat("volume", START_VOLUME);
   prefs.end();
 
-  if (currentStation >= (int)stations.size()) // список міг зменшитись
+  if (currentStation >= Stations::count()) // список міг зменшитись
     currentStation = 0;
 
   Serial.printf("⚙ Settings: station %d, volume %.2f\n", currentStation, currentVolume);
@@ -326,12 +198,13 @@ void saveVolumeIfIdle()
 void playStation(int index)
 {
   currentStation = index;
+  const Station &s = Stations::get(index);
   url.end();     // закрити поточне HTTP-з'єднання
   decoder.end(); // скинути стан MP3-декодера
   decoder.begin();
-  url.begin(stations[index].url.c_str(), "audio/mp3");
+  url.begin(s.url.c_str(), "audio/mp3");
   isPlaying = true;
-  Serial.printf("▶ [%d/%u] %s\n", index + 1, stations.size(), stations[index].name.c_str());
+  Serial.printf("▶ [%d/%u] %s\n", index + 1, Stations::count(), s.name.c_str());
   lastDataMs = millis(); // даємо новому з'єднанню 5 секунд «фори»
   lcdDirty = true;
 }
@@ -339,14 +212,14 @@ void playStation(int index)
 void nextStation()
 {
   reconnectAttempts = 0;
-  playStation((currentStation + 1) % (int)stations.size());
+  playStation((currentStation + 1) % Stations::count());
   saveStation();
 }
 
 void prevStation()
 {
   reconnectAttempts = 0;
-  playStation((currentStation - 1 + (int)stations.size()) % (int)stations.size());
+  playStation((currentStation - 1 + Stations::count()) % Stations::count());
   saveStation();
 }
 
@@ -374,7 +247,7 @@ void checkStreamHealth()
   reconnectAttempts++;
   if (reconnectAttempts > MAX_RECONNECTS)
   {
-    Serial.printf("✖ %s не відповідає, перемикаю на наступну\n", stations[currentStation].name.c_str());
+    Serial.printf("✖ %s не відповідає, перемикаю на наступну\n", Stations::get(currentStation).name.c_str());
     nextStation();
   }
   else
@@ -394,7 +267,9 @@ void handleSyncRequest()
   bool wasPlaying = isPlaying;
   url.end(); // звільняємо пам'ять потоку: два TLS-з'єднання одночасно — забагато
   lcdPrintLine(1, "Syncing...");
-  syncStations();
+  Stations::sync();
+  if (currentStation >= Stations::count()) // список міг зменшитись
+    currentStation = 0;
   lcdDirty = true;
 
   if (wasPlaying)
@@ -420,7 +295,7 @@ void handleWebCommand()
   switch (c)
   {
   case Command::Play:
-    if (arg >= 0 && arg < (int)stations.size())
+    if (arg >= 0 && arg < Stations::count())
     {
       reconnectAttempts = 0;
       playStation(arg);
@@ -440,6 +315,14 @@ void handleWebCommand()
     applyVolume(arg / 100.0);
     Serial.printf("🔊 Volume %d%% (web)\n", arg);
     break;
+  case Command::ResetStations:
+    Stations::resetToDefaults();
+    if (currentStation >= Stations::count())
+      currentStation = 0;
+    lcdDirty = true;
+    if (isPlaying)
+      playStation(currentStation);
+    break;
   default:
     break;
   }
@@ -452,7 +335,7 @@ void updateLcd()
   lcdDirty = false;
   lastLcdMs = millis();
 
-  lcdPrintLine(0, stations[currentStation].name.c_str());
+  lcdPrintLine(0, Stations::get(currentStation).name.c_str());
 
   char line[17];
   snprintf(line, sizeof(line), "%-2s V%3d%% %4ddB",
@@ -514,7 +397,7 @@ void setupRoutes()
     int idx = currentStation;
     doc["version"] = VERSION;
     doc["station"] = idx;
-    doc["stationName"] = idx < (int)stations.size() ? stations[idx].name : "";
+    doc["stationName"] = idx < Stations::count() ? Stations::get(idx).name : "";
     doc["playing"] = isPlaying;
     doc["volume"] = (int)(currentVolume * 100 + 0.5);
     doc["rssi"] = WiFi.RSSI();
@@ -573,10 +456,7 @@ void setupRoutes()
     sendAccepted(r); });
 
   server.on("/api/stations/reset", HTTP_POST, [](AsyncWebServerRequest *r)
-            {
-    stations = DEFAULT_STATIONS;
-    saveStations();
-    r->send(200, "application/json", "{\"ok\":true}"); });
+            { queueCommand(Command::ResetStations); sendAccepted(r); });
 }
 
 void setup()
@@ -590,8 +470,7 @@ void setup()
   delay(500); // дати монітору час підключитися
   printChipInfo();
 
-  setupStorage();
-  loadStations();
+  Stations::begin();
   loadSettings(); // після loadStations — перевіряє розмір списку
   setupPot();     // точка відліку для ручки; гучність лишається збереженою
 
